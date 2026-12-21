@@ -1,0 +1,13 @@
+/build/
+/install/
+/spidermonkey/build/
+/spidermonkey/install/
+/python/build/
+/python/dist/
+/python/src/*.egg-info/
+/python/src/mfjs/*.dll
+/python/src/mfjs/*.dylib
+/python/src/mfjs/*.pyd
+/python/src/mfjs/*.so
+__pycache__/
+.pytest_cache/

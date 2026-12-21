@@ -1,0 +1,24 @@
+--- a/js/src/gc/Scheduling.cpp
++++ b/js/src/gc/Scheduling.cpp
+@@ -336,13 +336,14 @@
+     JS::GCOptions options, JS::GCReason reason) {
+   MOZ_ASSERT_IF(options != JS::GCOptions::Normal, !inHighFrequencyGCMode_);
+ 
+-  // Additionally set high frequency mode for reasons that indicate that slices
+-  // aren't being triggered often enough and the allocation rate is high.
+-  if (options == JS::GCOptions::Normal &&
+-      (reason == JS::GCReason::ALLOC_TRIGGER ||
+-       reason == JS::GCReason::TOO_MUCH_MALLOC)) {
+-    inHighFrequencyGCMode_ = true;
+-  }
++  // mfjs: collections triggered by allocation (ALLOC_TRIGGER,
++  // TOO_MUCH_MALLOC) no longer force high frequency mode. An embedding without
++  // idle-time collections, as a browser schedules them, only ever collects for
++  // those reasons, so the mode never ended, shouldDecommit() never held, and no
++  // collection returned freed memory to the system: the process kept its peak
++  // memory. The mode is still entered when collections come closer together
++  // than JSGC_HIGH_FREQUENCY_TIME_LIMIT (updateHighFrequencyModeOnGCStart).
++  (void)reason;
+ }
+ 
+ static constexpr size_t BytesPerMB = 1024 * 1024;

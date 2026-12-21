@@ -1,0 +1,20 @@
+--- a/build/moz.configure/toolchain.configure
++++ b/build/moz.configure/toolchain.configure
+@@ -3037,14 +3037,9 @@
+ # able to easily remove the flags in the build files for certain executables.
+ @depends(c_compiler, target)
+ def cet_ldflags(c_compiler, target):
+-    ldflags = []
+-    if (
+-        c_compiler.type == "clang-cl"
+-        and c_compiler.version >= "11"
+-        and target.cpu == "x86_64"
+-    ):
+-        ldflags.append("-CETCOMPAT")
+-    return ldflags
++    # mfjs: the JIT does not work with hardware shadow stacks, and Windows ends a
++    # program that has them (any .NET 9 executable) if a library claims it does.
++    return []
+ 
+ 
+ set_config("MOZ_CETCOMPAT_LDFLAGS", cet_ldflags)

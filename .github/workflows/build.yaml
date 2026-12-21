@@ -1,0 +1,250 @@
+name: Build
+
+# Builds SpiderMonkey, mfjs and the Python extension for every platform, tests them and keeps as
+# artifacts of the run:
+#
+#   mfjs-<version>-<platform>.tar.gz (.zip for Windows)   header, libraries and licenses
+#   mfjs-<version>-cp311-abi3-<platform>.whl              the extension with the libraries
+#
+# Pushing a tag v<version>, such as v0.1.0 or v0.2.0rc1, publishes them as a GitHub release.
+# Other runs have the version 0.0.0.dev<run number>.
+#
+# SpiderMonkey takes by far the longest, so it is cached for each platform until something in
+# spidermonkey/ or the toolchain changes. A tag can use the caches of the main branch: push main,
+# wait for it to pass, then tag it.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md'] # has no effect on tags
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # Git Bash on Windows
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 20.04 has glibc 2.31, the oldest the Linux builds then run with
+          - platform: linux-x64
+            os: ubuntu-22.04
+            container: ubuntu:20.04
+            wheel: manylinux_2_31_x86_64
+          - platform: linux-arm64
+            os: ubuntu-22.04-arm
+            container: ubuntu:20.04
+            wheel: manylinux_2_31_aarch64
+          - platform: macos-x64
+            os: macos-15-intel
+            wheel: macosx_11_0_x86_64
+          - platform: macos-arm64
+            os: macos-15
+            wheel: macosx_11_0_arm64
+          - platform: win-x64
+            os: windows-2022
+            wheel: win_amd64
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      HOMEBREW_NO_INSTALL_UPGRADE: 1 # upgrading what is installed takes too long
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set the version
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) version=${GITHUB_REF#refs/tags/v} ;;
+            *) version=0.0.0.dev$GITHUB_RUN_NUMBER ;;
+          esac
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc|\.dev)[0-9]+)?$ ]]; then
+            echo "A tag has to look like v1.2.3 or v1.2.3rc1, not $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "MFJS_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install the toolchain
+        if: runner.os != 'Windows' # the runner has Visual Studio with clang
+        run: bash tools/toolchain.sh
+
+      # ---- SpiderMonkey, unless it is in the cache ----
+
+      - name: Look for SpiderMonkey in the cache
+        id: spidermonkey
+        uses: actions/cache/restore@v4
+        with:
+          path: spidermonkey/install
+          key: spidermonkey-${{ matrix.platform }}-${{ hashFiles('spidermonkey/**', 'tools/toolchain.sh') }}
+
+      - name: Install Python for the SpiderMonkey build (Linux)
+        if: runner.os == 'Linux' && steps.spidermonkey.outputs.cache-hit != 'true'
+        # Ubuntu 20.04 has Python 3.8, too old for the build, and actions/setup-python has none for it
+        run: |
+          apt-get install -y libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev libncursesw5-dev xz-utils \
+            tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev
+          curl -fsSL https://github.com/pyenv/pyenv-installer/raw/master/bin/pyenv-installer | bash
+          export PYENV_ROOT="$HOME/.pyenv"
+          "$PYENV_ROOT/bin/pyenv" install 3.10
+          "$PYENV_ROOT/bin/pyenv" global 3.10
+          echo "PYENV_ROOT=$PYENV_ROOT" >> "$GITHUB_ENV"
+          echo "$PYENV_ROOT/shims" >> "$GITHUB_PATH"
+
+      - name: Install Python for the SpiderMonkey build (macOS)
+        if: runner.os == 'macOS' && steps.spidermonkey.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Build SpiderMonkey (Linux)
+        if: runner.os == 'Linux' && steps.spidermonkey.outputs.cache-hit != 'true'
+        run: bash spidermonkey/build.sh
+
+      - name: Build SpiderMonkey (macOS)
+        if: runner.os == 'macOS' && steps.spidermonkey.outputs.cache-hit != 'true'
+        # It relies on linker behavior that later versions of Xcode 16 no longer have
+        run: |
+          xcode=$(xcode-select -p)
+          sudo xcode-select -switch /Applications/Xcode_16.0.app
+          bash spidermonkey/build.sh
+          sudo xcode-select -switch "$xcode"
+
+      - name: Install MozillaBuild (Windows)
+        if: runner.os == 'Windows' && steps.spidermonkey.outputs.cache-hit != 'true'
+        run: |
+          choco install -y wget make unzip
+          curl -fsSL -o "$RUNNER_TEMP/mozilla-build.exe" https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-Latest.exe
+          powershell -command 'Start-Process -Wait -FilePath "$env:RUNNER_TEMP/mozilla-build.exe" -ArgumentList "/S"'
+
+      - name: Build SpiderMonkey (Windows)
+        if: runner.os == 'Windows' && steps.spidermonkey.outputs.cache-hit != 'true'
+        env:
+          # Run in this console, as MozillaBuild 4.0 did
+          # https://groups.google.com/u/1/a/mozilla.org/g/dev-platform/c/hF51Q3j6ca8
+          USE_MINTTY: 0
+        run: /c/mozilla-build/start-shell.bat -use-full-path -here ./spidermonkey/build.sh
+
+      - name: Cache SpiderMonkey
+        # At once: a failure below must not cost this build
+        if: steps.spidermonkey.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: spidermonkey/install
+          key: ${{ steps.spidermonkey.outputs.cache-primary-key }}
+
+      # ---- mfjs ----
+
+      - name: Build and test mfjs
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmake -S . -B build -T ClangCL
+          else
+            CC=clang CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          fi
+          cmake --build build --config Release
+          (cd build && ctest -C Release --output-on-failure)
+          cmake --install build --config Release --prefix install
+
+      - name: Check that the libraries run on macOS 11
+        if: runner.os == 'macOS'
+        run: |
+          for library in install/lib/*.dylib; do
+            minimum=$(otool -l "$library" | awk '$1 == "minos" || ($1 == "version" && !found) {print $2; found = 1}' | head -1)
+            echo "$library needs macOS $minimum"
+            [ "$(printf '%s\n' "$minimum" 11.0 | sort -V | tail -1)" = 11.0 ]
+          done
+
+      - name: Pack the archive
+        run: |
+          name=mfjs-$MFJS_VERSION-${{ matrix.platform }}
+          cp -R install "$name"
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "dist/$name.zip" "$name"
+          else
+            tar -czf "dist/$name.tar.gz" "$name"
+          fi
+
+      # ---- The Python extension ----
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Build the wheel
+        # With the oldest Python it is for: headers of later ones can call what that one lacks
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          MFJS_WHEEL_PLATFORM: ${{ matrix.wheel }}
+          UV_PYTHON_PREFERENCE: only-managed
+        run: uv build --wheel --python 3.11 --out-dir dist python
+
+      - name: Test the wheel with every version of Python
+        env:
+          UV_PYTHON_PREFERENCE: only-managed
+        run: |
+          failed=()
+          for version in 3.11 3.12 3.13 3.14 3.15; do
+            echo "::group::Python $version"
+            uv run --no-project --isolated --python "$version" --with pytest --with ./dist/*.whl \
+              python -m pytest python/tests || failed+=("$version")
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "Failed with Python ${failed[*]}"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.whl
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist
+          options=()
+          if [[ "$GITHUB_REF_NAME" =~ (a|b|rc|dev)[0-9]+$ ]]; then
+            options+=(--prerelease)
+          fi
+          commit=$(cat spidermonkey/version)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "mfjs ${GITHUB_REF_NAME#v}" "${options[@]}" --notes "\
+          With SpiderMonkey of [mozilla-firefox/firefox@${commit:0:12}](https://github.com/mozilla-firefox/firefox/tree/$commit) and the [patches](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_REF_NAME/spidermonkey/patches) of this repository.
+
+          - \`mfjs-*.tar.gz\`, \`mfjs-*.zip\`: the C library with its header, for bindings in any language.
+          - \`*.whl\`: the Python extension, for Python 3.11 and later."

@@ -1,0 +1,65 @@
+--- a/build/moz.configure/pkg.configure
++++ b/build/moz.configure/pkg.configure
+@@ -10,7 +10,7 @@
+ 
+ @depends(compile_environment, target)
+ def use_pkg_config(compile_environment, target):
+-    return compile_environment and target.os not in ("WINNT", "OSX", "Android")
++    return compile_environment and target.os not in ("WINNT", "Android")
+ 
+ 
+ pkg_config = check_prog(
+--- a/build/moz.configure/toolchain.configure
++++ b/build/moz.configure/toolchain.configure
+@@ -308,7 +308,7 @@
+                 "tools are selected during the Xcode/Developer Tools installation."
+                 % sdk
+             )
+-        if version < Version(mac_sdk_min_version()):
++        if False:
+             die(
+                 'SDK version "%s" is too old. Please upgrade to at least %s. Try '
+                 "updating your system Xcode." % (version, mac_sdk_min_version())
+@@ -1927,7 +1927,7 @@
+         def try_linker(linker):
+             # Generate the compiler flag
+             if linker == "ld64":
+-                linker_flag = ["-fuse-ld=ld"]
++                linker_flag = ["-ld64" if c_compiler.version > "14.0.0" else "-fuse-ld=ld"]
+             elif linker:
+                 linker_flag = ["-fuse-ld=" + linker]
+             else:
+--- a/python/mozbuild/mozbuild/backend/recursivemake.py
++++ b/python/mozbuild/mozbuild/backend/recursivemake.py
+@@ -1512,9 +1512,9 @@
+         backend_file.write("FORCE_SHARED_LIB := 1\n")
+         backend_file.write(
+             "IMPORT_LIBRARY := %s\n"
+-            % self._pretty_path(libdef.import_path, backend_file)
++            % libdef.import_name
+         )
+-        shared_lib = self._pretty_path(libdef.output_path, backend_file)
++        shared_lib = libdef.lib_name
+         backend_file.write("SHARED_LIBRARY := %s\n" % shared_lib)
+         if libdef.soname:
+             backend_file.write("DSO_SONAME := %s\n" % libdef.soname)
+--- a/python/mozbuild/mozbuild/backend/visualstudio.py
++++ b/python/mozbuild/mozbuild/backend/visualstudio.py
+@@ -512,7 +512,7 @@
+         fh.write(b"$expanded = $bashargs -join ' '\r\n")
+         fh.write(b'$procargs = "-c", $expanded\r\n')
+ 
+-        if (Path(os.environ["MOZILLABUILD"]) / "msys2").exists():
++        if (Path(os.environ.get("MOZILLABUILD", "")) / "msys2").exists():
+             bash_path = rb"msys2\usr\bin\bash"
+         else:
+             bash_path = rb"msys\bin\bash"
+@@ -543,7 +543,7 @@
+             self.environment.topsrcdir, self.environment.topobjdir
+         ).replace("\\", "/")
+ 
+-        if (Path(os.environ["MOZILLABUILD"]) / "msys2").exists():
++        if (Path(os.environ.get("MOZILLABUILD", "")) / "msys2").exists():
+             bash_path = rb"msys2\usr\bin\bash"
+         else:
+             bash_path = rb"msys\bin\bash"

@@ -1,0 +1,16 @@
+# LF in every checkout, whatever core.autocrlf says: bash and patch fail on CRLF, and the
+# SpiderMonkey cache of the workflow is keyed by the content of these files.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.patch text eol=lf
+/spidermonkey/version text eol=lf
+
+# Never converted, should any be added
+*.dll binary
+*.dylib binary
+*.so binary
+*.png binary
+*.gz binary
+*.whl binary
+*.zip binary
