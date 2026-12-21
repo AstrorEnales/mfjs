@@ -137,6 +137,7 @@ jobs:
           # Run in this console, as MozillaBuild 4.0 did
           # https://groups.google.com/u/1/a/mozilla.org/g/dev-platform/c/hF51Q3j6ca8
           USE_MINTTY: 0
+          WORK: D:/sm # short, since Windows limits the length of paths
         run: /c/mozilla-build/start-shell.bat -use-full-path -here ./spidermonkey/build.sh
 
       - name: Cache SpiderMonkey

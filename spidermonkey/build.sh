@@ -63,8 +63,13 @@ if [ "$(cat "$source/.mfjs" 2> /dev/null)" != "$stamp" ]; then
     download "https://github.com/mozilla-firefox/firefox/archive/$commit.zip" "$archive"
   fi
   rm -rf "$source" "$work/firefox-$commit"
-  unzip -q "$archive" -d "$work"
-  mv "$work/firefox-$commit" "$source"
+  # Without large folders of tests: the build does not need them, and on Windows unzip fails if a
+  # path gets longer than 260 characters, as many of theirs do. It does need the tests' tools.
+  top=firefox-$commit
+  unzip -q "$archive" -d "$work" -x "$top/js/src/tests/test262/*" "$top/mobile/android/android-components/*" \
+    "$top/testing/web-platform/meta/*" "$top/testing/web-platform/tests/*" "$top/tools/lint/test/*"
+  unzip -q "$archive" "$top/testing/web-platform/tests/tools/*" -d "$work"
+  mv "$work/$top" "$source"
   for patch in "$here"/patches/*.patch; do
     echo "Applying $(basename "$patch")"
     patch -d "$source" -p1 --forward < "$patch"
