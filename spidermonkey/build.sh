@@ -24,25 +24,43 @@ case "$OSTYPE" in
   *) echo "Unsupported system: $OSTYPE"; exit 1 ;;
 esac
 
+# download <url> <file>. Tries again on any error, for about eight minutes: GitHub packs the archive
+# on demand and answers 429 when it is asked too often meanwhile, as by all jobs of a workflow.
+# (The curl of Ubuntu 20.04 lacks --retry-all-errors.)
+download() {
+  local wait
+  for wait in 30 60 120 240 0; do
+    if curl --proto '=https' --tlsv1.2 -fsSL -o "$2.part" "$1"; then
+      mv "$2.part" "$2"
+      return
+    fi
+    if [ "$wait" != 0 ]; then
+      echo "Trying again in $wait seconds: $1"
+      sleep "$wait"
+    fi
+  done
+  return 1
+}
+
+mkdir -p "$work" "$prefix"
+
 # SpiderMonkey's configure asks for rustc 1.90 or later and finds it in ~/.cargo/bin
 if ! { command -v rustup > /dev/null && rustup default 2> /dev/null | grep -q '^1\.90'; }; then
   host=()
   if [ "$platform" = windows ]; then
     host=(--default-host "$(clang --print-target-triple)")
   fi
-  curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/rust-lang/rustup/refs/tags/1.28.2/rustup-init.sh |
-    sh -s -- -y ${host[@]+"${host[@]}"} --default-toolchain 1.90.0
+  download https://raw.githubusercontent.com/rust-lang/rustup/refs/tags/1.28.2/rustup-init.sh "$work/rustup-init.sh"
+  sh "$work/rustup-init.sh" -y ${host[@]+"${host[@]}"} --default-toolchain 1.90.0
 fi
 command -v cbindgen > /dev/null || "$HOME/.cargo/bin/cargo" install cbindgen
 
-mkdir -p "$work" "$prefix"
 source=$work/firefox
 stamp=$(cat "$here/version" "$here"/patches/*.patch | cksum)
 if [ "$(cat "$source/.mfjs" 2> /dev/null)" != "$stamp" ]; then
   archive=$work/firefox-$commit.zip
   if [ ! -f "$archive" ]; then
-    curl -fsSL -o "$archive.part" "https://github.com/mozilla-firefox/firefox/archive/$commit.zip"
-    mv "$archive.part" "$archive"
+    download "https://github.com/mozilla-firefox/firefox/archive/$commit.zip" "$archive"
   fi
   rm -rf "$source" "$work/firefox-$commit"
   unzip -q "$archive" -d "$work"
