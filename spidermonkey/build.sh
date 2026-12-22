@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build SpiderMonkey for this platform: the Firefox commit in `version` with the changes in
 # `patches`, installed to install/. Needs the tools of tools/toolchain.sh and Python 3.10 or
-# later; on Windows it runs in the shell of MozillaBuild. Installs Rust 1.90 for the build; where
-# rustup is already set up, its default stays.
+# later; on Windows it runs in the shell of MozillaBuild. Brings its own Rust, in the work
+# folder.
 #
 #   WORK          where to download and build, build/ by default (7 GB)
 #   PREFIX        where to install, install/ by default
@@ -45,22 +45,22 @@ retry() {
 
 mkdir -p "$work" "$prefix"
 
-# SpiderMonkey's configure asks for rustc 1.90 or later. An existing rustup gets that version in
-# addition and keeps its default
-rust=1.90.0
-if [ "$platform" = windows ]; then
-  rust=$rust-$(clang --print-target-triple) # not the one for MinGW
-fi
-export PATH="$PATH:$HOME/.cargo/bin"
-if command -v rustup > /dev/null; then
-  retry rustup toolchain install "$rust" --profile minimal --no-self-update
-  export RUSTUP_TOOLCHAIN=$rust
-else
+# SpiderMonkey's configure asks for rustc 1.90 and cbindgen 0.29.4 or later. It looks for them in
+# $CARGO_HOME/bin first, so a Rust of its own there does not touch or depend on one that is installed
+export CARGO_HOME=$work/cargo RUSTUP_HOME=$work/rustup
+unset RUSTUP_TOOLCHAIN
+if ! "$CARGO_HOME/bin/rustc" --version 2> /dev/null | grep -q '^rustc 1\.90\.'; then
+  host=()
+  if [ "$platform" = windows ]; then
+    host=(--default-host "$(clang --print-target-triple)") # not the one for MinGW
+  fi
   retry curl --proto '=https' --tlsv1.2 -fsSL -o "$work/rustup-init.sh" \
     https://raw.githubusercontent.com/rust-lang/rustup/refs/tags/1.28.2/rustup-init.sh
-  sh "$work/rustup-init.sh" -y --default-toolchain "$rust"
+  retry sh "$work/rustup-init.sh" -y --no-modify-path --profile minimal ${host[@]+"${host[@]}"} --default-toolchain 1.90.0
 fi
-command -v cbindgen > /dev/null || cargo install cbindgen
+if [ ! -x "$CARGO_HOME/bin/cbindgen" ]; then
+  retry "$CARGO_HOME/bin/cargo" install cbindgen
+fi
 
 source=$work/firefox
 stamp=$(cat "$here/version" "$here"/patches/*.patch | cksum)
