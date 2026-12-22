@@ -1,11 +1,13 @@
 #!/bin/bash
 # Build SpiderMonkey for this platform: the Firefox commit in `version` with the changes in
 # `patches`, installed to install/. Needs the tools of tools/toolchain.sh and Python 3.10 or
-# later; on Windows it runs in the shell of MozillaBuild. Installs Rust if it is missing.
+# later; on Windows it runs in the shell of MozillaBuild. Installs Rust 1.90 for the build; where
+# rustup is already set up, its default stays.
 #
-#   WORK    where to download and build, build/ by default (7 GB)
-#   PREFIX  where to install, install/ by default
-#   JOBS    parallel jobs, all cores by default
+#   WORK          where to download and build, build/ by default (7 GB)
+#   PREFIX        where to install, install/ by default
+#   JOBS          parallel jobs, all cores by default
+#   GITHUB_TOKEN  used to download from GitHub, which limits anonymous downloads; optional
 #
 # Derived from setup.sh of PythonMonkey (https://github.com/Distributive-Network/PythonMonkey),
 # Copyright (c) 2023-2024 Distributive Corp., MIT license.
@@ -16,6 +18,8 @@ work=${WORK:-$here/build}
 prefix=${PREFIX:-$here/install}
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-2}")}
 commit=$(tr -d '\r\n' < "$here/version")
+token=${GITHUB_TOKEN:-}
+unset GITHUB_TOKEN # nothing else run here needs it
 
 case "$OSTYPE" in
   linux*) platform=linux ;;
@@ -24,18 +28,15 @@ case "$OSTYPE" in
   *) echo "Unsupported system: $OSTYPE"; exit 1 ;;
 esac
 
-# download <url> <file>. Tries again on any error, for about eight minutes: GitHub packs the archive
-# on demand and answers 429 when it is asked too often meanwhile, as by all jobs of a workflow.
-# (The curl of Ubuntu 20.04 lacks --retry-all-errors.)
-download() {
+# Run a command that downloads, again after a pause if it fails.
+retry() {
   local wait
   for wait in 30 60 120 240 0; do
-    if curl --proto '=https' --tlsv1.2 -fsSL -o "$2.part" "$1"; then
-      mv "$2.part" "$2"
+    if "$@"; then
       return
     fi
     if [ "$wait" != 0 ]; then
-      echo "Trying again in $wait seconds: $1"
+      echo "Trying again in $wait seconds: $1 $2 ..."
       sleep "$wait"
     fi
   done
@@ -44,32 +45,54 @@ download() {
 
 mkdir -p "$work" "$prefix"
 
-# SpiderMonkey's configure asks for rustc 1.90 or later and finds it in ~/.cargo/bin
-if ! { command -v rustup > /dev/null && rustup default 2> /dev/null | grep -q '^1\.90'; }; then
-  host=()
-  if [ "$platform" = windows ]; then
-    host=(--default-host "$(clang --print-target-triple)")
-  fi
-  download https://raw.githubusercontent.com/rust-lang/rustup/refs/tags/1.28.2/rustup-init.sh "$work/rustup-init.sh"
-  sh "$work/rustup-init.sh" -y ${host[@]+"${host[@]}"} --default-toolchain 1.90.0
+# SpiderMonkey's configure asks for rustc 1.90 or later. An existing rustup gets that version in
+# addition and keeps its default
+rust=1.90.0
+if [ "$platform" = windows ]; then
+  rust=$rust-$(clang --print-target-triple) # not the one for MinGW
 fi
-command -v cbindgen > /dev/null || "$HOME/.cargo/bin/cargo" install cbindgen
+export PATH="$PATH:$HOME/.cargo/bin"
+if command -v rustup > /dev/null; then
+  retry rustup toolchain install "$rust" --profile minimal --no-self-update
+  export RUSTUP_TOOLCHAIN=$rust
+else
+  retry curl --proto '=https' --tlsv1.2 -fsSL -o "$work/rustup-init.sh" \
+    https://raw.githubusercontent.com/rust-lang/rustup/refs/tags/1.28.2/rustup-init.sh
+  sh "$work/rustup-init.sh" -y --default-toolchain "$rust"
+fi
+command -v cbindgen > /dev/null || cargo install cbindgen
 
 source=$work/firefox
 stamp=$(cat "$here/version" "$here"/patches/*.patch | cksum)
 if [ "$(cat "$source/.mfjs" 2> /dev/null)" != "$stamp" ]; then
-  archive=$work/firefox-$commit.zip
-  if [ ! -f "$archive" ]; then
-    download "https://github.com/mozilla-firefox/firefox/archive/$commit.zip" "$archive"
+  # With git and not as an archive, which GitHub packs on demand and often refuses to (error 429)
+  rm -rf "$source"
+  git init -q "$source"
+  git -C "$source" remote add origin https://github.com/mozilla-firefox/firefox
+  # As it is in the repository, also where git is set up to convert line endings
+  git -C "$source" config core.autocrlf false
+  git -C "$source" config core.eol lf
+  git -C "$source" config core.longpaths true
+  # Leave out large folders of tests with long paths. The build uses the tools among them
+  git -C "$source" config core.sparseCheckout true
+  git -C "$source" config core.sparseCheckoutCone false
+  mkdir -p "$source/.git/info"
+  cat > "$source/.git/info/sparse-checkout" << 'END'
+/*
+!/js/src/tests/test262/
+!/mobile/android/android-components/
+!/testing/web-platform/meta/
+!/testing/web-platform/tests/*
+/testing/web-platform/tests/tools/
+!/tools/lint/test/
+END
+  login=()
+  if [ -n "$token" ]; then
+    login=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')")
   fi
-  rm -rf "$source" "$work/firefox-$commit"
-  # Without large folders of tests: the build does not need them, and on Windows unzip fails if a
-  # path gets longer than 260 characters, as many of theirs do. It does need the tests' tools.
-  top=firefox-$commit
-  unzip -q "$archive" -d "$work" -x "$top/js/src/tests/test262/*" "$top/mobile/android/android-components/*" \
-    "$top/testing/web-platform/meta/*" "$top/testing/web-platform/tests/*" "$top/tools/lint/test/*"
-  unzip -q "$archive" "$top/testing/web-platform/tests/tools/*" -d "$work"
-  mv "$work/$top" "$source"
+  retry git -C "$source" ${login[@]+"${login[@]}"} fetch -q --no-tags --depth 1 origin "$commit"
+  git -C "$source" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  rm -rf "$source/.git"
   for patch in "$here"/patches/*.patch; do
     echo "Applying $(basename "$patch")"
     patch -d "$source" -p1 --forward < "$patch"

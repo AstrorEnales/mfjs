@@ -28,8 +28,8 @@ contains it. If the build of a tag fails, nothing is published.
 1. Install the tools: `tools/toolchain.sh` on Ubuntu and macOS; on Windows, Visual Studio 2022 with
    its clang tools, LLVM and [MozillaBuild](https://firefox-source-docs.mozilla.org/setup/windows_build.html).
 2. Build SpiderMonkey, on Windows in the shell of MozillaBuild and with a short work folder, such as
-   `WORK=C:/sm`, because Windows limits the length of paths. It needs Python 3.10 or later, downloads
-   1.4 GB and takes a few minutes to an hour, depending on the number of cores:
+   `WORK=C:/sm`, because Windows limits the length of paths. It needs git and Python 3.10 or later, downloads
+   1 GB and takes a few minutes to an hour, depending on the number of cores:
 
    ```bash
    bash spidermonkey/build.sh

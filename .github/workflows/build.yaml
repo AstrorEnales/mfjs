@@ -113,11 +113,15 @@ jobs:
 
       - name: Build SpiderMonkey (Linux)
         if: runner.os == 'Linux' && steps.spidermonkey.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: bash spidermonkey/build.sh
 
       - name: Build SpiderMonkey (macOS)
         if: runner.os == 'macOS' && steps.spidermonkey.outputs.cache-hit != 'true'
         # It relies on linker behavior that later versions of Xcode 16 no longer have
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           xcode=$(xcode-select -p)
           sudo xcode-select -switch /Applications/Xcode_16.0.app
@@ -138,6 +142,7 @@ jobs:
           # https://groups.google.com/u/1/a/mozilla.org/g/dev-platform/c/hF51Q3j6ca8
           USE_MINTTY: 0
           WORK: D:/sm # short, since Windows limits the length of paths
+          GITHUB_TOKEN: ${{ github.token }}
         run: /c/mozilla-build/start-shell.bat -use-full-path -here ./spidermonkey/build.sh
 
       - name: Cache SpiderMonkey
