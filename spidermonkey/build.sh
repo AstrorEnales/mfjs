@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build SpiderMonkey for this platform: the Firefox commit in `version` with the changes in
 # `patches`, installed to install/. Needs the tools of tools/toolchain.sh and Python 3.10 or
-# later; on Windows it runs in the shell of MozillaBuild. Brings its own Rust, in the work
-# folder.
+# later. Brings its own Rust, in the work folder; on Windows, it needs an installed one and
+# runs in the shell of MozillaBuild.
 #
 #   WORK          where to download and build, build/ by default (7 GB)
 #   PREFIX        where to install, install/ by default
@@ -45,21 +45,32 @@ retry() {
 
 mkdir -p "$work" "$prefix"
 
-# SpiderMonkey's configure asks for rustc 1.90 and cbindgen 0.29.4 or later. It looks for them in
-# $CARGO_HOME/bin first, so a Rust of its own there does not touch or depend on one that is installed
-export CARGO_HOME=$work/cargo RUSTUP_HOME=$work/rustup
+# SpiderMonkey's configure asks for rustc 1.90 and cbindgen 0.29.4 or later, and looks for them in
+# $CARGO_HOME/bin first. The defaults of a Rust that is installed are never changed
 unset RUSTUP_TOOLCHAIN
-if ! "$CARGO_HOME/bin/rustc" --version 2> /dev/null | grep -q '^rustc 1\.90\.'; then
-  host=()
-  if [ "$platform" = windows ]; then
-    host=(--default-host "$(clang --print-target-triple)") # not the one for MinGW
+if [ "$platform" = windows ]; then
+  # CARGO_HOME and RUSTUP_HOME do not reach the installer from the shell of MozillaBuild, so this
+  # adds the version to the Rust that is installed, and selects it for this build
+  export PATH="$PATH:$HOME/.cargo/bin"
+  if ! command -v rustup > /dev/null; then
+    echo "Install Rust first, from https://rustup.rs"
+    exit 1
   fi
-  retry curl --proto '=https' --tlsv1.2 -fsSL -o "$work/rustup-init.sh" \
-    https://raw.githubusercontent.com/rust-lang/rustup/refs/tags/1.28.2/rustup-init.sh
-  retry sh "$work/rustup-init.sh" -y --no-modify-path --profile minimal ${host[@]+"${host[@]}"} --default-toolchain 1.90.0
-fi
-if [ ! -x "$CARGO_HOME/bin/cbindgen" ]; then
-  retry "$CARGO_HOME/bin/cargo" install cbindgen
+  rust=1.90.0-$(clang --print-target-triple) # not the one for MinGW
+  retry rustup toolchain install "$rust" --profile minimal --no-self-update
+  export RUSTUP_TOOLCHAIN=$rust
+  command -v cbindgen > /dev/null || retry cargo install cbindgen
+else
+  # Its own Rust, whatever else there is: configure does not work with that of Homebrew
+  export CARGO_HOME=$work/cargo RUSTUP_HOME=$work/rustup
+  if ! "$CARGO_HOME/bin/rustc" --version 2> /dev/null | grep -q '^rustc 1\.90\.'; then
+    retry curl --proto '=https' --tlsv1.2 -fsSL -o "$work/rustup-init.sh" \
+      https://raw.githubusercontent.com/rust-lang/rustup/refs/tags/1.28.2/rustup-init.sh
+    retry sh "$work/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain 1.90.0
+  fi
+  if [ ! -x "$CARGO_HOME/bin/cbindgen" ]; then
+    retry "$CARGO_HOME/bin/cargo" install cbindgen
+  fi
 fi
 
 source=$work/firefox
