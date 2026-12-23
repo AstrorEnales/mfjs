@@ -4,12 +4,15 @@
  *
  * Threads. An engine belongs to the thread that created it, and every function except
  * mfjs_release must be called on that thread; from another one it returns
- * MFJS_WRONG_THREAD and does nothing. A process may hold several engines, each on a thread
+ * MFJS_WRONG_THREAD and does nothing: the callbacks in its values stay the host's. A process may hold several engines, each on a thread
  * of its own; they share nothing. A thread can own one at a time. If it ends without
  * destroying it, the engine takes up memory until the process ends.
  *
+ * Processes. An engine does not survive fork(): its helper threads are missing in the child, which
+ * waits for them forever as soon as garbage is collected. Create engines after forking.
+ *
  * Lifetime of results. Strings and arrays the engine hands out are valid until the next
- * mfjs call that takes a `result`, so a binding converts them at once. Callback arguments
+ * mfjs call that takes a `result` has read its inputs, so a binding converts them at once. Callback arguments
  * are valid until the callback returns. Objects are handles: each one handed out, also
  * inside an array or as a callback argument, must be given back with mfjs_release.
  * Functions are objects.
@@ -59,10 +62,13 @@ typedef enum mfjs_kind {
   MFJS_UTF8 = 7,      /* as.data: `length` bytes; accepted, never handed out */
   MFJS_OBJECT = 8,    /* as.object: any object without a kind of its own */
   MFJS_FUNCTION = 9,  /* as.object, too; either kind is accepted for both */
-  MFJS_ARRAY = 10,    /* as.items: `length` values */
+  MFJS_ARRAY = 10,    /* as.items: `length` values. Handed out as MFJS_OBJECT within itself and below
+                         32 levels. A call fails if its result has more than 2^26 items in all, or 2^20
+                         once an array contains itself */
   MFJS_CALLBACK = 11, /* as.callback: a host function; accepted, never handed out */
   MFJS_RECORD = 12,   /* as.items: `length` values, in turn the name and the value of each
-                         property of a new plain object; accepted, never handed out */
+                         property of a new plain object, so an even number; accepted, never
+                         handed out */
 
   /* Typed arrays, as.data: `length` elements. Handed out as copies, not accepted. */
   MFJS_INT8S = 16,
@@ -105,15 +111,16 @@ typedef struct mfjs_host {
 
   /*
    * JavaScript no longer references a host function: called once for every time the id was
-   * passed in. It must not call the engine.
+   * passed in. It may call the engine, except from within mfjs_destroy.
    */
   void (*released)(void *context, int64_t callback);
 
-  /* console.log and its relatives; standard output or error when NULL. UTF-8. */
+  /* console.log and its relatives; standard output or error when NULL. UTF-8. May call the engine. */
   void (*print)(void *context, int32_t is_error, const char *text, size_t length);
 } mfjs_host;
 
-/* The failed call's exception, in UTF-8, valid until the next call that fails. */
+/* The failed call's exception, in UTF-8, valid until the next call that fails. host_error ids
+   come back as given up to 2^53 in magnitude. */
 typedef struct mfjs_error_info {
   const char *name; /* such as "TypeError"; empty if what was thrown is not an Error */
   const char *message;
@@ -130,7 +137,7 @@ MFJS_API int32_t mfjs_abi(void);
  */
 MFJS_API mfjs_engine *mfjs_create(const mfjs_host *host);
 
-/* Destroy the engine and every handle into it. Not from within a callback. */
+/* Destroy the engine and every handle into it. From within a callback, it fails with MFJS_ERROR. */
 MFJS_API int32_t mfjs_destroy(mfjs_engine *engine);
 
 MFJS_API const mfjs_error_info *mfjs_last_error(mfjs_engine *engine);
@@ -141,7 +148,8 @@ MFJS_API int32_t mfjs_eval(mfjs_engine *engine, const char *source, size_t lengt
 
 /*
  * The key of a property name, given in UTF-8, for the functions below. A name has one key for
- * the engine's lifetime, so a binding looks each name up once. Negative on failure.
+ * the engine's lifetime, so a binding looks each name up once, and each takes up memory until the
+ * engine is destroyed. Negative on failure: check before use, since -1 is also MFJS_SELF.
  */
 MFJS_API int32_t mfjs_key(mfjs_engine *engine, const char *name);
 

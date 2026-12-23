@@ -141,13 +141,22 @@ static int int_attribute(PyObject *object, const char *name, long *result) {
  * callable, how many that is cannot be told.
  */
 static int count_parameters(Callback *callback) {
-  PyObject *function, *code = NULL, *defaults = NULL;
+  PyObject *function, *self, *code = NULL, *defaults = NULL;
   int status = -1;
-  int bound = optional_attribute(callback->function, "__func__", &function);
-  if (bound < 0) {
+  int has_function = optional_attribute(callback->function, "__func__", &function);
+  if (has_function < 0) {
     return -1;
   }
-  if (!bound) {
+  /* A bound method; a staticmethod object has __func__ but no __self__ */
+  int bound = has_function ? optional_attribute(callback->function, "__self__", &self) : 0;
+  if (bound < 0) {
+    Py_DECREF(function);
+    return -1;
+  }
+  if (bound) {
+    Py_DECREF(self);
+  }
+  if (!has_function) {
     function = Py_NewRef(callback->function);
   }
   int found = optional_attribute(function, "__code__", &code);
@@ -267,10 +276,11 @@ static int items_to_js(Engine *engine, PyObject *value, mfjs_value *result, PyOb
   result->length = 0;
   result->as.items = items;
   for (Py_ssize_t i = 0; i < count; i++) {
-    if (to_js(engine, PyTuple_GetItem(copy, i), &items[i], keep)) {
+    int failed = to_js(engine, PyTuple_GetItem(copy, i), &items[i], keep);
+    result->length++; /* also a failed item: drop_callbacks needs to see what it holds */
+    if (failed) {
       return -1;
     }
-    result->length++; /* so that drop_callbacks sees what is there on failure */
   }
   return 0;
 }
@@ -294,10 +304,11 @@ static int dict_to_js(Engine *engine, PyObject *value, mfjs_value *result, PyObj
       PyErr_SetString(PyExc_TypeError, "The keys of a dict passed to JavaScript have to be strings.");
       return -1;
     }
-    if (to_js(engine, item, &items[i], keep)) {
+    int failed = to_js(engine, item, &items[i], keep);
+    result->length++;
+    if (failed) {
       return -1;
     }
-    result->length++;
   }
   return 0;
 }
@@ -390,7 +401,14 @@ typedef struct {
   mfjs_value few[6]; /* the values, if they fit */
 } Arguments;
 
-/* From position `first` of a tuple on. */
+/* For arguments the engine did not take. */
+static void release_arguments(Arguments *arguments) {
+  drop_callbacks(arguments->values, arguments->count);
+  Py_XDECREF(arguments->keep);
+}
+
+/* From position `first` of a tuple on. Converting runs Python code, such as __index__ or a list's
+ * __iter__, which may even close the engine: checked again at the end. */
 static int prepare(Engine *engine, PyObject *args, Py_ssize_t first, Arguments *result) {
   Py_ssize_t count = PyTuple_Size(args) - first;
   int room = sizeof result->few / sizeof *result->few;
@@ -405,10 +423,13 @@ static int prepare(Engine *engine, PyObject *args, Py_ssize_t first, Arguments *
     int failed = to_js(engine, PyTuple_GetItem(args, first + i), &result->values[i], &result->keep);
     result->count++;
     if (failed) {
-      drop_callbacks(result->values, result->count);
-      Py_XDECREF(result->keep);
+      release_arguments(result);
       return -1;
     }
+  }
+  if (check(engine)) {
+    release_arguments(result);
+    return -1;
   }
   return 0;
 }
@@ -523,7 +544,12 @@ static void raise_error(Engine *engine) {
     Py_XDECREF(id);
     if (exception) {
       Py_INCREF(exception);
+      /* Raising sets the context to the exception being handled here: keep the callback's own */
+      PyObject *context = PyException_GetContext(exception);
       PyErr_SetObject((PyObject *)Py_TYPE(exception), exception);
+      if (context) {
+        PyException_SetContext(exception, context);
+      }
       Py_DECREF(exception);
     }
     if (PyErr_Occurred()) {
@@ -544,6 +570,17 @@ static void raise_error(Engine *engine) {
 }
 
 /* The Python value of a finished call, or its exception. */
+/* Once no call is in progress, the exceptions of callbacks are of no use any more. */
+static void forget_raised(Engine *engine) {
+  if (engine->depth == 0 && PyDict_Size(engine->raised) > 0) {
+    /* May run finalizers, which must not see the exception */
+    PyObject *type, *exception, *traceback;
+    PyErr_Fetch(&type, &exception, &traceback);
+    PyDict_Clear(engine->raised);
+    PyErr_Restore(type, exception, traceback);
+  }
+}
+
 static PyObject *finish(Engine *engine, int32_t status, const mfjs_value *result) {
   PyObject *value = NULL;
   if (status == MFJS_OK) {
@@ -553,13 +590,7 @@ static PyObject *finish(Engine *engine, int32_t status, const mfjs_value *result
   } else {
     raise_error(engine);
   }
-  if (engine->depth == 0 && PyDict_Size(engine->raised) > 0) {
-    /* May run finalizers, which must not see the exception */
-    PyObject *type, *exception, *traceback;
-    PyErr_Fetch(&type, &exception, &traceback);
-    PyDict_Clear(engine->raised);
-    PyErr_Restore(type, exception, traceback);
-  }
+  forget_raised(engine);
   return value;
 }
 
@@ -728,7 +759,7 @@ static PyObject *get_property(Object *object, PyObject *name) {
     return NULL;
   }
   int32_t key = key_of(engine, name);
-  if (key < 0) {
+  if (key < 0 || check(engine)) { /* the name's __hash__ can be Python code */
     return NULL;
   }
   mfjs_value result;
@@ -757,7 +788,8 @@ static int set_property(Object *object, PyObject *name, PyObject *value) {
   }
   PyObject *keep = NULL;
   mfjs_value converted;
-  if (to_js(engine, value, &converted, &keep)) {
+  /* Converting can run Python code, which may close the engine */
+  if (to_js(engine, value, &converted, &keep) || check(engine)) {
     drop_callbacks(&converted, 1);
     Py_XDECREF(keep);
     return -1;
@@ -765,6 +797,9 @@ static int set_property(Object *object, PyObject *name, PyObject *value) {
   engine->depth++;
   int32_t status = mfjs_set(engine->js, object->handle, key, &converted);
   engine->depth--;
+  if (status == MFJS_WRONG_THREAD) {
+    drop_callbacks(&converted, 1); /* not taken */
+  }
   Py_XDECREF(keep);
   mfjs_value nothing = {MFJS_UNDEFINED, 0, {0}};
   PyObject *result = finish(engine, status, &nothing);
@@ -833,6 +868,9 @@ static PyObject *function_call(PyObject *self, PyObject *args, PyObject *kwargs)
   begin(engine);
   int32_t status = mfjs_apply(engine->js, function->handle, receiver, arguments.count, arguments.values, &result);
   end(engine);
+  if (status == MFJS_WRONG_THREAD) {
+    drop_callbacks(arguments.values, arguments.count); /* not taken */
+  }
   PyObject *value = finish(engine, status, &result);
   Py_XDECREF(arguments.keep);
   return value;
@@ -855,6 +893,9 @@ static PyObject *new_instance(PyObject *module, PyObject *args) {
   int32_t status = mfjs_construct(engine->js, ((Object *)constructor)->handle, MFJS_SELF, arguments.count,
                                   arguments.values, &result);
   end(engine);
+  if (status == MFJS_WRONG_THREAD) {
+    drop_callbacks(arguments.values, arguments.count); /* not taken */
+  }
   PyObject *value = finish(engine, status, &result);
   Py_XDECREF(arguments.keep);
   return value;
@@ -947,6 +988,7 @@ static PyObject *engine_collect(PyObject *self, PyObject *args, PyObject *kwargs
   begin(engine);
   mfjs_collect(engine->js, shrink);
   end(engine);
+  forget_raised(engine); /* of FinalizationRegistry callbacks */
   return Py_NewRef(Py_None);
 }
 

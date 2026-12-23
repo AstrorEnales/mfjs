@@ -118,6 +118,23 @@ def test_values_that_cannot_cross(js, identity):
     assert identity(1) == 1
 
 
+def test_arrays_within_themselves_are_objects(js):
+    a = js.eval("(() => { const a = [1]; a.push(a, [a, 2]); return a; })()")
+    assert (a[0], a[2][1]) == (1, 2)
+    for inner in (a[1], a[2][0]):
+        assert isinstance(inner, mfjs.Object)
+        assert inner.length == 3
+    # The same array twice, but not within itself
+    assert js.eval("(() => { const a = [1]; return [a, a]; })()") == [[1], [1]]
+
+
+def test_arrays_too_large_to_copy(js):
+    for source in ("new Array(2 ** 32 - 1)", "[1, [new Array(2 ** 30)]]"):
+        with pytest.raises(mfjs.Error, match="too large"):
+            js.eval(source)
+    assert js.eval("new Array(3)") == [None] * 3
+
+
 def test_null_is_false_and_not_none():
     assert not mfjs.null
     assert mfjs.null is not None
@@ -223,6 +240,7 @@ def test_functions_get_the_arguments_they_take(js):
     assert call(lambda a, *rest: [a, list(rest)]) == [1, [2, 3]]
     assert call(Methods().one) == [1]
     assert call(Methods.two) == [1, 2]
+    assert call(staticmethod(lambda a, b: [a, b])) == [1, 2]
     assert call(Methods()) == [1, 2, 3]
     assert call(max) == 3
     assert call_without(lambda a, b=0: [a, b]) == [None, 0]
@@ -268,15 +286,120 @@ def test_javascript_can_handle_exceptions(js):
         js.eval("(f) => { try { f(); } catch { throw kept; } }")(lambda: 1 / 0)
 
 
+def test_errors_in_promises_do_not_replace_that_of_the_call(js):
+    messages = []
+
+    def job():
+        try:
+            js.eval("throw Error('inner')")
+        except mfjs.Error as e:
+            messages.append(e.message)
+
+    with pytest.raises(mfjs.Error, match="outer"):
+        js.eval("(job) => { Promise.resolve().then(() => job()); throw Error('outer'); }")(job)
+    assert messages == ["inner"]
+
+
+def test_an_exception_keeps_its_own_context(js):
+    def fail():
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            raise ValueError("inner")
+
+    try:
+        raise KeyError("outer")
+    except KeyError:
+        with pytest.raises(ValueError) as caught:
+            js.eval("(f) => f()")(fail)
+    assert isinstance(caught.value.__context__, ZeroDivisionError)
+
+
 def test_a_result_that_cannot_cross_is_an_error(js):
     with pytest.raises(TypeError, match="type set"):
         js.eval("(f) => f()")(lambda: {1})
+
+
+ITEMS = ["item%d" % i for i in range(3000)]
+MAKE_ITEMS = "Array.from({length: 3000}, (_, i) => 'item' + i)"
+
+
+def test_functions_released_during_a_call_can_call_the_engine(js):
+    """Letting go of a Python function can run a __del__ that uses the engine, before the result of
+    the call in progress is converted."""
+    ran = []
+
+    class UsesEngine:
+        def __del__(self):
+            ran.append(js.eval("Array(500).fill('overwritten')"))
+
+    def function_with(owner):
+        return lambda: owner
+
+    keep = js.eval("(f) => { globalThis.kept = f; }")
+    produce = js.eval("() => { const a = []; for (let i = 0; i < 2e5; i++) { a.push({i}); } return %s; }" % MAKE_ITEMS)
+    for _ in range(200):
+        keep(function_with(UsesEngine()))  # the previous one is garbage now
+        before = len(ran)
+        assert produce() == ITEMS
+        if len(ran) > before:
+            break
+    else:
+        pytest.fail("no function was released during a call")
+    js.eval("kept = undefined")
+
+
+def test_console_output_can_call_the_engine(js, monkeypatch):
+    class Writer:
+        def write(self, text):
+            js.eval("Array(500).fill('overwritten')")
+
+    monkeypatch.setattr(sys, "stdout", Writer())
+    assert js.eval("Promise.resolve().then(() => console.log('later')); " + MAKE_ITEMS) == ITEMS
+
+
+def test_functions_released_during_a_failing_call_leave_its_error(js):
+    ran = []
+
+    class FailsInEngine:
+        def __del__(self):
+            try:
+                js.eval("throw new RangeError('from __del__')")
+            except mfjs.Error:
+                ran.append(1)
+
+    def function_with(owner):
+        return lambda: owner
+
+    keep = js.eval("(f) => { globalThis.kept = f; }")
+    fail = js.eval("() => { const a = []; for (let i = 0; i < 2e5; i++) { a.push({i}); } null.x; }")
+    for _ in range(200):
+        keep(function_with(FailsInEngine()))
+        before = len(ran)
+        with pytest.raises(mfjs.Error, match="^TypeError"):
+            fail()
+        if len(ran) > before:
+            break
+    else:
+        pytest.fail("no function was released during a call")
+    js.eval("kept = undefined")
+
+
+def test_console_survives_changed_builtins():
+    def work():
+        with mfjs.Engine() as engine:
+            engine.eval("Array.prototype.join = () => 7; console.log(1)")
+            return engine.eval("1 + 1")
+
+    assert on_thread(work) == 2
 
 
 def test_console_writes_to_sys_stdout(js, capsys):
     js.eval("console.log('β', 1); console.error('bad')")
     captured = capsys.readouterr()
     assert (captured.out, captured.err) == ("β 1\n", "bad\n")
+    js.eval("console.log('a\\0b')")
+    assert capsys.readouterr().out == "a\0b\n"
 
 
 # ---- Lifetimes ----
@@ -295,6 +418,40 @@ def test_python_functions_are_released(js):
     assert released() is None
 
 
+def test_callbacks_are_released_when_a_nested_value_fails(identity):
+    def f():
+        pass
+
+    released = weakref.ref(f)
+    for value in ([[f, {1}]], [{"a": f, "b": {1}}]):
+        with pytest.raises(TypeError, match="type set"):
+            identity(value)
+    del f, value
+    assert released() is None
+
+
+def test_closing_the_engine_while_arguments_are_converted():
+    def work():
+        engines = []
+
+        class ClosesTheEngine:
+            def __index__(self):
+                engines[-1].close()
+                return 1
+
+        engines.append(mfjs.Engine())
+        with pytest.raises(RuntimeError, match="closed"):
+            engines[-1].eval("(x) => x")(lambda: 1, ClosesTheEngine())
+        engines.append(mfjs.Engine())
+        o = engines[-1].eval("({})")
+        with pytest.raises(RuntimeError, match="closed"):
+            o.x = ClosesTheEngine()
+        with mfjs.Engine() as engine:
+            return engine.eval("1 + 1")
+
+    assert on_thread(work) == 2
+
+
 def test_objects_are_released(js):
     finalized = []
     registry = mfjs.new(js.eval("FinalizationRegistry"), finalized.append)
@@ -306,6 +463,21 @@ def test_objects_are_released(js):
     del held
     js.collect(shrink=True)
     js.eval("1")
+    assert finalized == ["gone"]
+
+
+def test_small_functions_do_not_delay_garbage_collection(js):
+    # Once optimized, such a function never checks whether a collection is due
+    make = js.eval("(() => { const f = (i) => ({i}); for (let i = 0; i < 1e6; i++) { f(i); } return f; })()")
+    finalized = []
+    registry = mfjs.new(js.eval("FinalizationRegistry"), finalized.append)
+    old = js.eval("({})")
+    registry.register(old, "gone")
+    js.collect()  # moves it out of the nursery, too
+    del old
+    for _ in range(10):
+        held = [make(i) for i in range(300000)]  # long enough to leave the nursery
+        del held
     assert finalized == ["gone"]
 
 

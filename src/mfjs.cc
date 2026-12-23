@@ -13,18 +13,23 @@
 #include <js/Exception.h>
 #include <js/GCAPI.h>
 #include <js/Initialization.h>
+#include <js/Interrupt.h>
 #include <js/Object.h>
 #include <js/RealmOptions.h>
 #include <js/SourceText.h>
 #include <js/Stack.h>
 #include <js/String.h>
 #include <js/experimental/TypedData.h>
+#include <js/friend/StackLimits.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -63,13 +68,16 @@ public:
     return position;
   }
 
+  // Keeps one chunk of the usual size for what comes next, and gives larger ones back.
   void rewind(Mark mark) {
     position = mark;
-    if (mark.chunk == 0 && mark.used == 0 && chunks.size() > 1) {
-      chunks.resize(1);
+    size_t used = mark.used > 0 ? mark.chunk + 1 : mark.chunk;
+    while (chunks.size() > used + 1 || (chunks.size() > used && chunks.back().size > CHUNK)) {
+      chunks.pop_back();
     }
   }
 
+  // nullptr if there is not enough memory
   template<typename T>
   T *allocate(size_t count) {
     size_t size = (count * sizeof(T) + 7) & ~size_t(7);
@@ -79,7 +87,11 @@ public:
     }
     if (position.chunk == chunks.size()) {
       size_t chunkSize = size > CHUNK ? size : CHUNK;
-      chunks.push_back({std::unique_ptr<char[]>(new char[chunkSize]), chunkSize});
+      std::unique_ptr<char[]> data(new (std::nothrow) char[chunkSize]);
+      if (!data) {
+        return nullptr;
+      }
+      chunks.push_back({std::move(data), chunkSize});
     }
     char *start = chunks[position.chunk].data.get() + position.used;
     position.used += size;
@@ -98,11 +110,23 @@ private:
   Mark position;
 };
 
-// Arrays nested deeper than this reach the host as objects; a cyclic array is one.
+// Arrays nested deeper than this reach the host as objects.
 constexpr int MAX_ARRAY_DEPTH = 32;
+
+// Items in one value handed to the host, those of nested arrays included. A few arrays are enough
+// for more, if they are sparse or share arrays.
+constexpr uint32_t MAX_ITEMS = 1 << 26;
+
+// How many more there can be once an array contains itself: every way through a few arrays that
+// contain each other is a nested array of its own.
+constexpr uint32_t MAX_CYCLIC_ITEMS = 1 << 20;
 
 // Kept free below the JS stack limit, for the host's callbacks and the engine itself.
 constexpr size_t STACK_RESERVE = 256 * 1024;
+
+// JavaScript uses no more, also where the stack has no limit, as with `ulimit -s unlimited`:
+// a recursion without end would take all memory.
+constexpr size_t MAX_STACK = 64 * 1024 * 1024;
 
 constexpr char HOST_ERROR[] = "hostError";
 
@@ -262,12 +286,14 @@ constexpr JSClass HOLDER_CLASS = {
 
 bool callHost(JSContext *cx, unsigned argc, JS::Value *vp);
 
-bool newHostFunction(JSContext *cx, int64_t id, JS::MutableHandleValue result) {
+// `made` counts the host functions whose holder exists: from then on, its finalizer reports them.
+bool newHostFunction(JSContext *cx, int64_t id, JS::MutableHandleValue result, int64_t &made) {
   JS::RootedObject holder(cx, JS_NewObject(cx, &HOLDER_CLASS));
   if (!holder) {
     return false;
   }
   JS::SetReservedSlot(holder, 0, JS::PrivateValue(new HostFunction{engineOf(cx), id}));
+  made++;
   JSFunction *function = js::NewFunctionWithReserved(cx, callHost, 0, 0, "hostFunction");
   if (!function) {
     return false;
@@ -280,7 +306,12 @@ bool newHostFunction(JSContext *cx, int64_t id, JS::MutableHandleValue result) {
 
 // ---- Values ----
 
-bool toJs(JSContext *cx, const mfjs_value &value, JS::MutableHandleValue result) {
+// `made` counts the host functions made, as newHostFunction does.
+bool toJs(JSContext *cx, const mfjs_value &value, JS::MutableHandleValue result, int64_t &made) {
+  js::AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return false;
+  }
   switch (value.kind) {
     case MFJS_UNDEFINED:
       result.setUndefined();
@@ -331,7 +362,7 @@ bool toJs(JSContext *cx, const mfjs_value &value, JS::MutableHandleValue result)
         return false;
       }
       for (int32_t i = 0; i < value.length; i++) {
-        if (!toJs(cx, value.as.items[i], items[i])) {
+        if (!toJs(cx, value.as.items[i], items[i], made)) {
           return false;
         }
       }
@@ -343,8 +374,12 @@ bool toJs(JSContext *cx, const mfjs_value &value, JS::MutableHandleValue result)
       return true;
     }
     case MFJS_CALLBACK:
-      return newHostFunction(cx, value.as.callback, result);
+      return newHostFunction(cx, value.as.callback, result, made);
     case MFJS_RECORD: {
+      if (value.length % 2 != 0) {
+        JS_ReportErrorUTF8(cx, "mfjs: a record of %d values, which are no pairs", value.length);
+        return false;
+      }
       JS::RootedObject object(cx, JS_NewPlainObject(cx));
       if (!object) {
         return false;
@@ -352,9 +387,9 @@ bool toJs(JSContext *cx, const mfjs_value &value, JS::MutableHandleValue result)
       JS::RootedValue name(cx);
       JS::RootedValue item(cx);
       JS::RootedId id(cx);
-      for (int32_t i = 0; i + 1 < value.length; i += 2) {
-        if (!toJs(cx, value.as.items[i], &name) || !JS_ValueToId(cx, name, &id) ||
-            !toJs(cx, value.as.items[i + 1], &item) ||
+      for (int32_t i = 0; i < value.length; i += 2) {
+        if (!toJs(cx, value.as.items[i], &name, made) || !JS_ValueToId(cx, name, &id) ||
+            !toJs(cx, value.as.items[i + 1], &item, made) ||
             !JS_DefinePropertyById(cx, object, id, item, JSPROP_ENUMERATE)) {
           return false;
         }
@@ -368,26 +403,67 @@ bool toJs(JSContext *cx, const mfjs_value &value, JS::MutableHandleValue result)
   }
 }
 
+// After a conversion failed: report the callbacks in `values` that did not become functions, which
+// are those after the first `made`, in the order toJs visits them. So `released` comes for every
+// callback passed in.
+void releaseUnconverted(mfjs_engine *engine, const mfjs_value *values, int32_t count, int64_t &made) {
+  for (int32_t i = 0; i < count; i++) {
+    if (values[i].kind == MFJS_CALLBACK) {
+      if (made > 0) {
+        made--;
+      } else {
+        engine->collected.push_back(values[i].as.callback);
+      }
+    } else if (values[i].kind == MFJS_ARRAY || values[i].kind == MFJS_RECORD) {
+      releaseUnconverted(engine, values[i].as.items, values[i].length, made);
+    }
+  }
+}
+
+void releaseAll(mfjs_engine *engine, const mfjs_value *values, int32_t count) {
+  int64_t none = 0;
+  releaseUnconverted(engine, values, count, none);
+}
+
+// One value of the host; if that fails, its callbacks are released.
+bool valueToJs(JSContext *cx, const mfjs_value &value, JS::MutableHandleValue result) {
+  int64_t made = 0;
+  if (toJs(cx, value, result, made)) {
+    return true;
+  }
+  releaseUnconverted(engineOf(cx), &value, 1, made);
+  return false;
+}
+
+// Memory from the arena, or nullptr with an exception pending.
+template<typename T>
+T *allocate(JSContext *cx, size_t count) {
+  T *memory = engineOf(cx)->arena.allocate<T>(count);
+  if (!memory) {
+    JS_ReportOutOfMemory(cx);
+  }
+  return memory;
+}
+
 bool stringToHost(JSContext *cx, JSString *string, mfjs_value *result) {
   JSLinearString *linear = JS_EnsureLinearString(cx, string);
   if (!linear) {
     return false;
   }
-  Arena &arena = engineOf(cx)->arena;
   size_t length = JS::GetLinearStringLength(linear);
-  JS::AutoCheckCannotGC nogc(cx);
-  result->length = static_cast<int32_t>(length);
-  if (JS::LinearStringHasLatin1Chars(linear)) {
-    char *text = arena.allocate<char>(length);
-    memcpy(text, JS::GetLatin1LinearStringChars(nogc, linear), length);
-    result->kind = MFJS_LATIN1;
-    result->as.data = text;
-  } else {
-    char16_t *text = arena.allocate<char16_t>(length);
-    memcpy(text, JS::GetTwoByteLinearStringChars(nogc, linear), length * sizeof(char16_t));
-    result->kind = MFJS_UTF16;
-    result->as.data = text;
+  bool latin1 = JS::LinearStringHasLatin1Chars(linear);
+  size_t size = latin1 ? length : length * sizeof(char16_t);
+  char *text = engineOf(cx)->arena.allocate<char>(size);
+  if (!text) {
+    JS_ReportOutOfMemory(cx);
+    return false;
   }
+  JS::AutoCheckCannotGC nogc(cx);
+  memcpy(text, latin1 ? static_cast<const void *>(JS::GetLatin1LinearStringChars(nogc, linear))
+                      : JS::GetTwoByteLinearStringChars(nogc, linear), size);
+  result->kind = latin1 ? MFJS_LATIN1 : MFJS_UTF16;
+  result->length = static_cast<int32_t>(length);
+  result->as.data = text;
   return true;
 }
 
@@ -431,7 +507,29 @@ void dropHandles(mfjs_engine *engine, const mfjs_value *values, int32_t count) {
   }
 }
 
-bool toHost(JSContext *cx, JS::HandleValue value, mfjs_value *result, int depth = 0) {
+// An array whose items are being converted, and the one around it.
+struct OpenArray {
+  JS::HandleObject array;
+  const OpenArray *outer;
+  int depth;
+};
+
+// Whether an array is converted with its items: not within itself, and not too deep. `room` is how
+// many items the value converted can still have.
+bool canOpen(JSObject *array, const OpenArray *outer, uint32_t &room) {
+  if (outer && outer->depth >= MAX_ARRAY_DEPTH) {
+    return false;
+  }
+  for (; outer; outer = outer->outer) {
+    if (outer->array == array) {
+      room = std::min(room, MAX_CYCLIC_ITEMS);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool toHost(JSContext *cx, JS::HandleValue value, mfjs_value *result, const OpenArray *outer, uint32_t &room) {
   mfjs_engine *engine = engineOf(cx);
   result->length = 0;
   result->as.callback = 0;
@@ -456,23 +554,31 @@ bool toHost(JSContext *cx, JS::HandleValue value, mfjs_value *result, int depth 
     result->kind = MFJS_BIGINT;
   } else if (value.isObject()) {
     JS::RootedObject object(cx, &value.toObject());
-    bool isArray = false;
-    if (depth < MAX_ARRAY_DEPTH && !JS::IsArrayObject(cx, object, &isArray)) {
+    bool isArray;
+    if (!JS::IsArrayObject(cx, object, &isArray)) {
       return false;
     }
     mfjs_kind typed = JS_IsTypedArrayObject(object) ? kindOfTypedArray(object) : MFJS_OBJECT;
     if (typed != MFJS_OBJECT) {
+      size_t length = JS_GetTypedArrayLength(object);
+      if (length > INT32_MAX) {
+        JS_ReportErrorUTF8(cx, "mfjs: a typed array of %zu elements is too long for the host", length);
+        return false;
+      }
       size_t size = JS_GetArrayBufferViewByteLength(object);
-      char *copy = engine->arena.allocate<char>(size);
+      char *copy = allocate<char>(cx, size);
+      if (!copy) {
+        return false;
+      }
       JS::AutoCheckCannotGC nogc(cx);
       bool isShared;
       memcpy(copy, JS_GetArrayBufferViewData(object, &isShared, nogc), size);
       result->kind = typed;
-      result->length = static_cast<int32_t>(JS_GetTypedArrayLength(object));
+      result->length = static_cast<int32_t>(length);
       result->as.data = copy;
       return true;
     }
-    if (!isArray) {
+    if (!isArray || !canOpen(object, outer, room)) {
       result->kind = JS::IsCallable(object) ? MFJS_FUNCTION : MFJS_OBJECT;
       result->as.object = hold(engine, object);
       return true;
@@ -481,10 +587,19 @@ bool toHost(JSContext *cx, JS::HandleValue value, mfjs_value *result, int depth 
     if (!JS::GetArrayLength(cx, object, &length)) {
       return false;
     }
-    auto *items = engine->arena.allocate<mfjs_value>(length);
+    if (length > room) {
+      JS_ReportErrorUTF8(cx, "mfjs: an array is too large for the host, counting the arrays in it");
+      return false;
+    }
+    room -= length;
+    auto *items = allocate<mfjs_value>(cx, length);
+    if (!items) {
+      return false;
+    }
+    const OpenArray open = {object, outer, outer ? outer->depth + 1 : 1};
     JS::RootedValue item(cx);
     for (uint32_t i = 0; i < length; i++) {
-      if (!JS_GetElement(cx, object, i, &item) || !toHost(cx, item, &items[i], depth + 1)) {
+      if (!JS_GetElement(cx, object, i, &item) || !toHost(cx, item, &items[i], &open, room)) {
         dropHandles(engine, items, static_cast<int32_t>(i));
         return false;
       }
@@ -497,6 +612,19 @@ bool toHost(JSContext *cx, JS::HandleValue value, mfjs_value *result, int depth 
     return false;
   }
   return true;
+}
+
+bool toHost(JSContext *cx, JS::HandleValue value, mfjs_value *result) {
+  uint32_t room = MAX_ITEMS;
+  return toHost(cx, value, result, nullptr, room);
+}
+
+// The value of a call, for the host. Earlier results are given up only now, after this call has read
+// its inputs, which may be among them.
+bool resultToHost(JSContext *cx, JS::HandleValue value, mfjs_value *result) {
+  mfjs_engine *engine = engineOf(cx);
+  engine->arena.rewind(engine->base);
+  return toHost(cx, value, result);
 }
 
 // ---- Calls into the host ----
@@ -513,7 +641,10 @@ bool callHost(JSContext *cx, unsigned argc, JS::Value *vp) {
 
   Arena::Mark start = engine->arena.mark();
   Arena::Mark base = engine->base;
-  auto *argv = engine->arena.allocate<mfjs_value>(args.length());
+  auto *argv = allocate<mfjs_value>(cx, args.length());
+  if (!argv) {
+    return false;
+  }
   for (unsigned i = 0; i < args.length(); i++) {
     if (!toHost(cx, args[i], &argv[i])) {
       dropHandles(engine, argv, static_cast<int32_t>(i));
@@ -545,22 +676,32 @@ bool callHost(JSContext *cx, unsigned argc, JS::Value *vp) {
 
 bool print(JSContext *cx, bool isError, JS::HandleString string) {
   mfjs_engine *engine = engineOf(cx);
-  JS::UniqueChars text = JS_EncodeStringToUTF8(cx, string);
-  if (!text) {
+  JSLinearString *linear = JS_EnsureLinearString(cx, string);
+  if (!linear) {
     return false;
   }
+  std::string text(JS::GetDeflatedUTF8StringLength(linear), '\0'); // NULs included
+  text.resize(JS::DeflateStringToUTF8Buffer(linear, mozilla::Span(text.data(), text.size())));
   if (engine->host.print) {
-    engine->host.print(engine->host.context, isError, text.get(), strlen(text.get()));
+    // The host may call the engine from here, as from a host function: keep what is in the arena
+    Arena::Mark base = engine->base;
+    Arena::Mark mark = engine->base = engine->arena.mark();
+    engine->host.print(engine->host.context, isError, text.data(), text.size());
+    engine->base = base;
+    engine->arena.rewind(mark);
   } else {
-    fprintf(isError ? stderr : stdout, "%s\n", text.get());
+    FILE *file = isError ? stderr : stdout;
+    fwrite(text.data(), 1, text.size(), file);
+    fputc('\n', file);
   }
   return true;
 }
 
 bool print(JSContext *cx, unsigned argc, JS::Value *vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  JS::RootedString string(cx, args[1].toString());
-  if (!print(cx, args[0].toBoolean(), string)) {
+  // A script can change what the prelude passes, such as with its own Array.prototype.join
+  JS::RootedString string(cx, JS::ToString(cx, args.get(1)));
+  if (!string || !print(cx, JS::ToBoolean(args.get(0)), string)) {
     return false;
   }
   args.rval().setUndefined();
@@ -606,7 +747,11 @@ void takeError(mfjs_engine *engine) {
       engine->errorStack = textProperty(cx, object, "stack", "");
       JS::RootedValue id(cx);
       if (JS_GetProperty(cx, object, HOST_ERROR, &id) && id.isNumber()) {
-        engine->error.host_error = static_cast<int64_t>(id.toNumber());
+        // Any script can set this: take only an id that mfjs_throw can have put there
+        double number = id.toNumber();
+        if (std::fabs(number) <= 9007199254740992.0 && number == std::trunc(number)) {
+          engine->error.host_error = static_cast<int64_t>(number);
+        }
       }
     } else {
       JS::RootedString string(cx, JS::ToString(cx, exception));
@@ -658,27 +803,48 @@ public:
     if (engine->depth++ == 0) {
       freeReleasedHandles(engine);
     }
-    engine->arena.rewind(engine->base);
+    // Start a garbage collection that is due. Scripts do so in loops and most calls, but a host may
+    // call nothing but small functions, which are compiled without that check
+    JS_CheckForInterrupt(engine->cx);
   }
 
   ~Entry() {
-    if (engine->depth == 1) {
-      runJobs(engine);
-    }
-    if (--engine->depth > 0) {
+    if (engine->depth > 1) {
+      engine->depth--;
       return;
     }
-    while (!engine->collected.empty()) {
-      int64_t id = engine->collected.back();
-      engine->collected.pop_back();
-      if (engine->host.released) {
-        engine->host.released(engine->host.context, id);
+    // Letting go of a function can run code of the host that calls the engine, such as a destructor.
+    // Such calls must leave the result of this one alone, and are calls in progress meanwhile, for
+    // mfjs_destroy
+    if (!engine->collected.empty()) {
+      Arena::Mark base = engine->base;
+      engine->base = engine->arena.mark();
+      std::string name = engine->errorName, message = engine->errorMessage, stack = engine->errorStack;
+      int64_t hostError = engine->error.host_error;
+      while (!engine->collected.empty()) {
+        int64_t id = engine->collected.back();
+        engine->collected.pop_back();
+        if (engine->host.released) {
+          engine->host.released(engine->host.context, id);
+        }
       }
+      engine->base = base;
+      engine->errorName = std::move(name);
+      engine->errorMessage = std::move(message);
+      engine->errorStack = std::move(stack);
+      engine->error = {engine->errorName.c_str(), engine->errorMessage.c_str(), engine->errorStack.c_str(), hostError};
     }
+    engine->depth = 0;
   }
 
   // The status of a call that succeeded or left an exception pending.
   int32_t finish(bool ok) {
+    if (engine->depth == 1) {
+      // Jobs can run callbacks that fail in calls of their own: keep this one's exception apart
+      JS::AutoSaveExceptionState exception(engine->cx);
+      runJobs(engine);
+      exception.restore();
+    }
     if (!ok) {
       takeError(engine);
     }
@@ -690,22 +856,33 @@ private:
 };
 
 bool onOwnThread(const mfjs_engine *engine) {
-  return threadEngine == engine; // unlike a thread's id, never true for a later thread
+  return engine && threadEngine == engine; // unlike a thread's id, never true for a later thread
 }
 
 JSObject *objectOf(mfjs_engine *engine, mfjs_object *target) {
   return target ? target->object.get() : engine->global->get();
 }
 
+// The host's arguments; if that fails, the callbacks among them that are no functions yet are released.
 bool argumentsToJs(JSContext *cx, int32_t argc, const mfjs_value *argv, JS::RootedVector<JS::Value> &result) {
-  if (!result.resize(argc)) {
+  int64_t made = 0;
+  bool ok = result.resize(argc);
+  for (int32_t i = 0; ok && i < argc; i++) {
+    ok = toJs(cx, argv[i], result[i], made);
+  }
+  if (!ok) {
+    releaseUnconverted(engineOf(cx), argv, argc, made);
+  }
+  return ok;
+}
+
+// The id of a key from mfjs_key, or false with an exception pending.
+bool idOf(mfjs_engine *engine, int32_t key, JS::MutableHandleId id) {
+  if (key < 0 || static_cast<size_t>(key) >= engine->keys.size()) {
+    JS_ReportErrorUTF8(engine->cx, "mfjs: %d is no key", key);
     return false;
   }
-  for (int32_t i = 0; i < argc; i++) {
-    if (!toJs(cx, argv[i], result[i])) {
-      return false;
-    }
-  }
+  id.set(engine->keys[key]);
   return true;
 }
 
@@ -746,7 +923,7 @@ bool initialize(mfjs_engine *engine) {
     return false;
   }
   JS_SetContextPrivate(cx, engine);
-  size_t stack = threadStackSize();
+  size_t stack = std::min(threadStackSize(), MAX_STACK);
   JS_SetNativeStackQuota(cx, stack > 2 * STACK_RESERVE ? stack - STACK_RESERVE : stack / 2);
   JS::ContextOptionsRef(cx).setWasm(true).setAsyncStack(true);
   if (!js::UseInternalJobQueues(cx) || !JS::InitSelfHostedCode(cx)) {
@@ -812,12 +989,18 @@ int32_t mfjs_destroy(mfjs_engine *engine) {
   if (!onOwnThread(engine)) {
     return MFJS_WRONG_THREAD;
   }
+  if (engine->depth > 0) {
+    return MFJS_ERROR;
+  }
   if (engine->cx) {
     while (engine->handles) {
       freeHandle(engine, engine->handles);
     }
     engine->global.reset();
     engine->callbackResult.reset();
+    engine->keys.clear(); // their destructors need the context
+    engine->keyOfName.clear();
+    engine->cleanups.clear();
     JS::LeaveRealm(engine->cx, nullptr);
     JS_DestroyContext(engine->cx);
   }
@@ -846,7 +1029,7 @@ int32_t mfjs_eval(mfjs_engine *engine, const char *source, size_t length, const 
   JS::SourceText<mozilla::Utf8Unit> text;
   JS::RootedValue value(cx);
   return entry.finish(text.init(cx, source, length, JS::SourceOwnership::Borrowed) &&
-                      JS::Evaluate(cx, options, text, &value) && toHost(cx, value, result));
+                      JS::Evaluate(cx, options, text, &value) && resultToHost(cx, value, result));
 }
 
 int32_t mfjs_key(mfjs_engine *engine, const char *name) {
@@ -879,12 +1062,12 @@ int32_t mfjs_get(mfjs_engine *engine, mfjs_object *target, int32_t key, mfjs_val
   JS::RootedObject object(cx, objectOf(engine, target));
   JS::RootedValue value(cx, JS::ObjectValue(*object));
   if (key != MFJS_SELF) {
-    JS::RootedId id(cx, engine->keys[key]);
-    if (!JS_GetPropertyById(cx, object, id, &value)) {
+    JS::RootedId id(cx);
+    if (!idOf(engine, key, &id) || !JS_GetPropertyById(cx, object, id, &value)) {
       return entry.finish(false);
     }
   }
-  return entry.finish(toHost(cx, value, result));
+  return entry.finish(resultToHost(cx, value, result));
 }
 
 int32_t mfjs_set(mfjs_engine *engine, mfjs_object *target, int32_t key, const mfjs_value *value) {
@@ -894,9 +1077,13 @@ int32_t mfjs_set(mfjs_engine *engine, mfjs_object *target, int32_t key, const mf
   Entry entry(engine);
   JSContext *cx = engine->cx;
   JS::RootedObject object(cx, objectOf(engine, target));
-  JS::RootedId id(cx, engine->keys[key]);
+  JS::RootedId id(cx);
+  if (!idOf(engine, key, &id)) {
+    releaseAll(engine, value, 1);
+    return entry.finish(false);
+  }
   JS::RootedValue converted(cx);
-  return entry.finish(toJs(cx, *value, &converted) && JS_SetPropertyById(cx, object, id, converted));
+  return entry.finish(valueToJs(cx, *value, &converted) && JS_SetPropertyById(cx, object, id, converted));
 }
 
 int32_t mfjs_call(mfjs_engine *engine, mfjs_object *target, int32_t key, int32_t argc, const mfjs_value *argv,
@@ -910,8 +1097,9 @@ int32_t mfjs_call(mfjs_engine *engine, mfjs_object *target, int32_t key, int32_t
   JS::RootedValue self(cx);
   JS::RootedValue function(cx, JS::ObjectValue(*object));
   if (key != MFJS_SELF) {
-    JS::RootedId id(cx, engine->keys[key]);
-    if (!JS_GetPropertyById(cx, object, id, &function)) {
+    JS::RootedId id(cx);
+    if (!idOf(engine, key, &id) || !JS_GetPropertyById(cx, object, id, &function)) {
+      releaseAll(engine, argv, argc);
       return entry.finish(false);
     }
     self.setObject(*object);
@@ -919,7 +1107,7 @@ int32_t mfjs_call(mfjs_engine *engine, mfjs_object *target, int32_t key, int32_t
   JS::RootedVector<JS::Value> arguments(cx);
   JS::RootedValue value(cx);
   return entry.finish(argumentsToJs(cx, argc, argv, arguments) &&
-                      JS::Call(cx, self, function, arguments, &value) && toHost(cx, value, result));
+                      JS::Call(cx, self, function, arguments, &value) && resultToHost(cx, value, result));
 }
 
 int32_t mfjs_apply(mfjs_engine *engine, mfjs_object *function, mfjs_object *self, int32_t argc,
@@ -937,7 +1125,7 @@ int32_t mfjs_apply(mfjs_engine *engine, mfjs_object *function, mfjs_object *self
   JS::RootedVector<JS::Value> arguments(cx);
   JS::RootedValue value(cx);
   return entry.finish(argumentsToJs(cx, argc, argv, arguments) &&
-                      JS::Call(cx, receiver, callee, arguments, &value) && toHost(cx, value, result));
+                      JS::Call(cx, receiver, callee, arguments, &value) && resultToHost(cx, value, result));
 }
 
 int32_t mfjs_construct(mfjs_engine *engine, mfjs_object *target, int32_t key, int32_t argc, const mfjs_value *argv,
@@ -950,8 +1138,9 @@ int32_t mfjs_construct(mfjs_engine *engine, mfjs_object *target, int32_t key, in
   JS::RootedObject object(cx, objectOf(engine, target));
   JS::RootedValue function(cx, JS::ObjectValue(*object));
   if (key != MFJS_SELF) {
-    JS::RootedId id(cx, engine->keys[key]);
-    if (!JS_GetPropertyById(cx, object, id, &function)) {
+    JS::RootedId id(cx);
+    if (!idOf(engine, key, &id) || !JS_GetPropertyById(cx, object, id, &function)) {
+      releaseAll(engine, argv, argc);
       return entry.finish(false);
     }
   }
@@ -961,10 +1150,13 @@ int32_t mfjs_construct(mfjs_engine *engine, mfjs_object *target, int32_t key, in
     return entry.finish(false);
   }
   JS::RootedValue value(cx, JS::ObjectValue(*created));
-  return entry.finish(toHost(cx, value, result));
+  return entry.finish(resultToHost(cx, value, result));
 }
 
 void mfjs_release(mfjs_engine *engine, mfjs_object *object) {
+  if (!engine || !object) {
+    return;
+  }
   if (onOwnThread(engine)) {
     freeHandle(engine, object);
     return;
@@ -978,7 +1170,7 @@ int32_t mfjs_return(mfjs_engine *engine, const mfjs_value *value) {
     return MFJS_WRONG_THREAD;
   }
   JS::RootedValue converted(engine->cx);
-  if (!toJs(engine->cx, *value, &converted)) {
+  if (!valueToJs(engine->cx, *value, &converted)) {
     takeError(engine);
     return MFJS_ERROR;
   }
@@ -1014,5 +1206,5 @@ int32_t mfjs_collect(mfjs_engine *engine, int32_t shrink) {
   Entry entry(engine);
   JS::PrepareForFullGC(engine->cx);
   JS::NonIncrementalGC(engine->cx, shrink ? JS::GCOptions::Shrink : JS::GCOptions::Normal, JS::GCReason::API);
-  return MFJS_OK;
+  return entry.finish(true);
 }

@@ -9,9 +9,12 @@ name: Build
 # Pushing a tag v<version>, such as v0.1.0 or v0.2.0rc1, publishes them as a GitHub release.
 # Other runs have the version 0.0.0.dev<run number>.
 #
-# SpiderMonkey takes by far the longest, so it is cached for each platform until something in
-# spidermonkey/ or the toolchain changes. A tag can use the caches of the main branch: push main,
-# wait for it to pass, then tag it.
+# SpiderMonkey takes by far the longest, so it is cached for each platform. The key covers what its
+# build depends on: the files in spidermonkey/, among them ci.env with the settings of the steps
+# below, tools/toolchain.sh, and the runner and container. A change to any builds SpiderMonkey
+# again. Tools that are not pinned, such as Visual Studio on the runner, do not: the cache keeps the
+# build that passed. A tag can use the caches of the main branch: push main, wait for it to pass,
+# then tag it.
 
 on:
   push:
@@ -85,12 +88,16 @@ jobs:
 
       # ---- SpiderMonkey, unless it is in the cache ----
 
+      - name: Read the settings of the SpiderMonkey build
+        # Every setting the build steps use comes from here, which the cache key covers
+        run: sed -e 's/\r$//' -e '/^#/d' -e '/^$/d' spidermonkey/ci.env | tee -a "$GITHUB_ENV"
+
       - name: Look for SpiderMonkey in the cache
         id: spidermonkey
         uses: actions/cache/restore@v4
         with:
           path: spidermonkey/install
-          key: spidermonkey-${{ matrix.platform }}-${{ hashFiles('spidermonkey/**', 'tools/toolchain.sh') }}
+          key: spidermonkey-${{ matrix.platform }}-${{ matrix.os }}-${{ matrix.container }}-${{ hashFiles('spidermonkey/**', 'tools/toolchain.sh') }}
 
       - name: Install Python for the SpiderMonkey build (Linux)
         if: runner.os == 'Linux' && steps.spidermonkey.outputs.cache-hit != 'true'
@@ -100,8 +107,8 @@ jobs:
             tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev
           curl -fsSL https://github.com/pyenv/pyenv-installer/raw/master/bin/pyenv-installer | bash
           export PYENV_ROOT="$HOME/.pyenv"
-          "$PYENV_ROOT/bin/pyenv" install 3.10
-          "$PYENV_ROOT/bin/pyenv" global 3.10
+          "$PYENV_ROOT/bin/pyenv" install "$SPIDERMONKEY_PYTHON"
+          "$PYENV_ROOT/bin/pyenv" global "$SPIDERMONKEY_PYTHON"
           echo "PYENV_ROOT=$PYENV_ROOT" >> "$GITHUB_ENV"
           echo "$PYENV_ROOT/shims" >> "$GITHUB_PATH"
 
@@ -109,7 +116,7 @@ jobs:
         if: runner.os == 'macOS' && steps.spidermonkey.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: ${{ env.SPIDERMONKEY_PYTHON }}
 
       - name: Build SpiderMonkey (Linux)
         if: runner.os == 'Linux' && steps.spidermonkey.outputs.cache-hit != 'true'
@@ -119,12 +126,11 @@ jobs:
 
       - name: Build SpiderMonkey (macOS)
         if: runner.os == 'macOS' && steps.spidermonkey.outputs.cache-hit != 'true'
-        # It relies on linker behavior that later versions of Xcode 16 no longer have
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           xcode=$(xcode-select -p)
-          sudo xcode-select -switch /Applications/Xcode_16.0.app
+          sudo xcode-select -switch "$SPIDERMONKEY_XCODE"
           bash spidermonkey/build.sh
           sudo xcode-select -switch "$xcode"
 
@@ -132,7 +138,7 @@ jobs:
         if: runner.os == 'Windows' && steps.spidermonkey.outputs.cache-hit != 'true'
         run: |
           choco install -y wget make unzip
-          curl -fsSL -o "$RUNNER_TEMP/mozilla-build.exe" https://ftp.mozilla.org/pub/mozilla/libraries/win32/MozillaBuildSetup-Latest.exe
+          curl -fsSL -o "$RUNNER_TEMP/mozilla-build.exe" "$SPIDERMONKEY_MOZILLABUILD"
           powershell -command 'Start-Process -Wait -FilePath "$env:RUNNER_TEMP/mozilla-build.exe" -ArgumentList "/S"'
 
       - name: Build SpiderMonkey (Windows)
@@ -141,7 +147,7 @@ jobs:
           # Run in this console, as MozillaBuild 4.0 did
           # https://groups.google.com/u/1/a/mozilla.org/g/dev-platform/c/hF51Q3j6ca8
           USE_MINTTY: 0
-          WORK: D:/sm # short, since Windows limits the length of paths
+          WORK: ${{ env.SPIDERMONKEY_WORK_WINDOWS }}
           GITHUB_TOKEN: ${{ github.token }}
         run: /c/mozilla-build/start-shell.bat -use-full-path -here ./spidermonkey/build.sh
 
